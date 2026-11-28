@@ -1,0 +1,184 @@
+// =====================================================================
+// DAX MEASURES FOR THE BANKING RISK DASHBOARD
+// =====================================================================
+// In Power BI the 3 MySQL views are renamed to:
+//     vw_customer_360   -> Customers
+//     vw_loan_portfolio -> Loans
+//     vw_transactions   -> Transactions
+// plus a 'Date' table we create ourselves (below).
+//
+// HOW TO ADD A MEASURE: select a table in the Data pane -> Home -> New measure
+// -> paste ONE block below (name = formula) -> Enter.
+// Tip: create an empty table called "_Measures" to keep all measures in one place.
+//
+// COLUMN vs MEASURE (common interview question):
+//   Calculated COLUMN = computed once per ROW, stored in the model (uses memory).
+//   MEASURE           = computed on the fly for whatever is FILTERED on screen.
+//   Use measures for totals, %, ratios. Use columns only for things you
+//   want to slice/filter by.
+// =====================================================================
+
+
+// ---------------------------------------------------------------------
+// 0. DATE TABLE  (Modeling -> New table)
+// ---------------------------------------------------------------------
+Date =
+ADDCOLUMNS (
+    CALENDAR ( DATE ( 2019, 1, 1 ), DATE ( 2026, 12, 31 ) ),
+    "Year", YEAR ( [Date] ),
+    "Month No", MONTH ( [Date] ),
+    "Month", FORMAT ( [Date], "MMM" ),
+    "Year-Month", FORMAT ( [Date], "YYYY-MM" ),
+    "Quarter", "Q" & QUARTER ( [Date] )
+)
+// Then: right-click Date table -> Mark as date table -> choose [Date].
+// Relationships:  Date[Date] 1 -> * Transactions[txn_date]      (ACTIVE)
+//                 Date[Date] 1 -> * Loans[disbursal_date]       (INACTIVE, dotted line)
+
+
+// ---------------------------------------------------------------------
+// 1. LOAN PORTFOLIO KPIs
+// ---------------------------------------------------------------------
+Total Loans =
+COUNTROWS ( Loans )
+
+Total Disbursed =
+SUM ( Loans[loan_amount] )
+
+Total Outstanding =
+CALCULATE ( SUM ( Loans[outstanding_amount] ), Loans[loan_status] <> "Closed" )
+
+NPA Outstanding =
+CALCULATE ( SUM ( Loans[outstanding_amount] ), Loans[is_npa] = 1 )
+
+// Gross NPA % = how much of the money lent out has gone bad (RBI definition: 90+ DPD)
+Gross NPA % =
+DIVIDE ( [NPA Outstanding], [Total Outstanding], 0 )
+
+NPA Loan Count =
+CALCULATE ( COUNTROWS ( Loans ), Loans[is_npa] = 1 )
+
+// Count-based: what % of loans are NPA (Gross NPA % above is money-based)
+NPA Rate % =
+DIVIDE ( [NPA Loan Count], [Total Loans] )
+
+// Share of loans that are late at all (1+ DPD) - early-warning signal
+Delinquency Rate % =
+DIVIDE (
+    CALCULATE ( COUNTROWS ( Loans ), Loans[days_past_due] > 0 ),
+    CALCULATE ( COUNTROWS ( Loans ), Loans[loan_status] <> "Closed" )
+)
+
+// Weighted average: big loans count more than small loans
+Weighted Avg Interest Rate =
+DIVIDE (
+    SUMX ( Loans, Loans[loan_amount] * Loans[interest_rate] ),
+    SUM ( Loans[loan_amount] )
+) / 100
+
+// Disbursement uses the INACTIVE relationship -> USERELATIONSHIP switches it on
+Disbursed (by Disbursal Date) =
+CALCULATE (
+    SUM ( Loans[loan_amount] ),
+    USERELATIONSHIP ( 'Date'[Date], Loans[disbursal_date] )
+)
+
+
+// ---------------------------------------------------------------------
+// 2. CUSTOMER RISK KPIs
+// ---------------------------------------------------------------------
+Total Customers =
+DISTINCTCOUNT ( Customers[customer_id] )
+
+High Risk Customers =
+CALCULATE ( [Total Customers], Customers[risk_category] = "High" )
+
+High Risk % =
+DIVIDE ( [High Risk Customers], [Total Customers] )
+
+Avg Credit Score =
+AVERAGE ( Customers[credit_score] )
+
+// Average DTI only for people who actually have loans
+Avg DTI Ratio =
+CALCULATE ( AVERAGE ( Customers[dti_ratio] ), Customers[active_loans] > 0 )
+
+// Exposure at risk = money owed by High-risk customers
+High Risk Exposure =
+CALCULATE ( SUM ( Customers[total_outstanding] ), Customers[risk_category] = "High" )
+
+
+// ---------------------------------------------------------------------
+// 3. TRANSACTION MONITORING KPIs
+// ---------------------------------------------------------------------
+Total Txn Value =
+SUM ( Transactions[amount] )
+
+Txn Count =
+COUNTROWS ( Transactions )
+
+Flagged Txns =
+CALCULATE ( [Txn Count], Transactions[risk_flag] = 1 )
+
+Flagged Txn % =
+DIVIDE ( [Flagged Txns], [Txn Count] )
+
+Flagged Txn Value =
+CALCULATE ( [Total Txn Value], Transactions[risk_flag] = 1 )
+
+// Time intelligence (needs the Date table marked as date table)
+Txn Value Prev Month =
+CALCULATE ( [Total Txn Value], DATEADD ( 'Date'[Date], -1, MONTH ) )
+
+Txn Value MoM % =
+DIVIDE ( [Total Txn Value] - [Txn Value Prev Month], [Txn Value Prev Month] )
+
+Txn Value YTD =
+TOTALYTD ( [Total Txn Value], 'Date'[Date] )
+
+
+// ---------------------------------------------------------------------
+// 4. RISK FLAGS FOR VISUALS (conditional formatting)
+// ---------------------------------------------------------------------
+// Returns a colour. Use it in: Format visual -> Cell elements / Data colors
+// -> fx -> Format style: Field value -> pick this measure.
+NPA Colour =
+VAR npa = [Gross NPA %]
+RETURN
+    SWITCH ( TRUE (),
+        npa >= 0.05, "#D64550",      // red    : above 5% is bad
+        npa >= 0.03, "#E8A33D",      // amber  : 3-5% watch
+        "#2E9E6A"                    // green  : below 3% healthy
+    )
+
+// Text flag for tables
+Risk Flag Icon =
+SWITCH (
+    SELECTEDVALUE ( Customers[risk_category] ),
+    "High",   "🔴 High",
+    "Medium", "🟠 Medium",
+    "Low",    "🟢 Low"
+)
+
+// Dynamic title that changes with the slicer selection
+Dashboard Title =
+"Risk overview - "
+    & IF ( ISFILTERED ( Customers[region] ),
+           CONCATENATEX ( VALUES ( Customers[region] ), Customers[region], ", " ),
+           "All regions" )
+
+
+// ---------------------------------------------------------------------
+// 5. ROW-LEVEL SECURITY (RLS) - NOT measures, these go in
+//    Modeling -> Manage roles -> select table -> paste filter
+// ---------------------------------------------------------------------
+// STATIC RLS: one role per region. Role "North_Manager", table Customers:
+//     [region] = "North"
+//
+// DYNAMIC RLS: ONE role for everyone. Add a small table UserAccess with
+// two columns (email, region) - e.g. via Home -> Enter data. No relationship
+// needed. On the Customers table put this filter:
+//     [region] = LOOKUPVALUE ( UserAccess[region], UserAccess[email], USERPRINCIPALNAME () )
+// Each manager signs in and automatically sees only their region.
+// Because Customers -> Loans and Customers -> Transactions are related,
+// the filter flows down and those tables are secured too.
